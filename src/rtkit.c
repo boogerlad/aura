@@ -659,14 +659,15 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                         break;
                     case MSG_SYSLOG_LOG:
 #ifdef RTKIT_SYSLOG
-                    {
-                        u64 index = FIELD_GET(MSG_SYSLOG_LOG_INDEX, msg->msg);
-                        u64 stride = rtk->syslog_size + sizeof(struct syslog_log);
-                        struct syslog_log *log = rtk->syslog_bfr.bfr + stride * index;
-                        rtkit_printf("syslog: [%s]%s", log->context, log->msg);
-                        if (log->msg[strlen(log->msg) - 1] != '\n')
-                            printf("\n");
-                    }
+                        /* The log of an inherited session is in a buffer unknown here. */
+                        if (rtk->syslog_bfr.bfr) {
+                            u64 index = FIELD_GET(MSG_SYSLOG_LOG_INDEX, msg->msg);
+                            u64 stride = rtk->syslog_size + sizeof(struct syslog_log);
+                            struct syslog_log *log = rtk->syslog_bfr.bfr + stride * index;
+                            rtkit_printf("syslog: [%s]%s", log->context, log->msg);
+                            if (log->msg[strlen(log->msg) - 1] != '\n')
+                                printf("\n");
+                        }
 #endif
                         if (!asc_send(rtk->asc, &asc_msg))
                             rtkit_printf("failed to ack syslog\n");
@@ -1118,6 +1119,15 @@ bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask)
     return rtkit_boot_internal(rtk, RTKIT_WARM_TIMEOUT_US, true, last_mask, true);
 }
 
+/*
+ * Go on in the session an earlier stage left running, with no handshake. The buffers stay that
+ * stage's, and what the firmware still sends to the crash log endpoint is a crash.
+ */
+void rtkit_inherit(rtkit_dev_t *rtk)
+{
+    rtk->inherited = true;
+}
+
 /* Boot the IOP, or adopt the session of one a previous stage left running. Such
  * an IOP already completed HELLO/EPMAP and does not repeat them, so the only
  * accepted evidence is a CPU that was running before the wakeup and no HELLO
@@ -1286,9 +1296,14 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap
     return rtkit_wait_iop_power(rtk, target, timeout_usec);
 }
 
+bool rtkit_quiesce_timed(rtkit_dev_t *rtk, u32 timeout_usec)
+{
+    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED, timeout_usec);
+}
+
 bool rtkit_quiesce(rtkit_dev_t *rtk)
 {
-    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED, 0);
+    return rtkit_quiesce_timed(rtk, 0);
 }
 
 /* An IDLE the IOP acknowledged: the CPU stopped in its idle loop. */

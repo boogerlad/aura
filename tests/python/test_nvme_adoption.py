@@ -160,6 +160,9 @@ static int pcie_ans_power_off(void)
 static bool rtkit_idle(rtkit_dev_t *r) { return true; }
 static bool rtkit_idle_late(rtkit_dev_t *r) { return true; }
 static bool rtkit_idle_wait(rtkit_dev_t *r, u32 timeout_usec) { return true; }
+/* T8152 is test_nvme_t8152_handover.py's. */
+static struct { void *entry; } next_stage;
+static void rtkit_inherit(rtkit_dev_t *r) { assert(0); }
 static bool rtkit_boot_warm(rtkit_dev_t *r, u32 mask)
 {
     assert(r);
@@ -189,7 +192,7 @@ struct asc_message { u64 msg0; u32 msg1; };
 static void asc_i2a_enable(asc_dev_t *a, bool on) {}
 static bool asc_recv(asc_dev_t *a, struct asc_message *m) { return false; }
 static u32 asc_cpu_status(asc_dev_t *a) { return 0x6a; }
-static bool rtkit_quiesce(rtkit_dev_t *r) { assert(r); quiesces++; return true; }
+static bool rtkit_quiesce_timed(rtkit_dev_t *r, u32 us) { assert(r && us); quiesces++; return true; }
 static void rtkit_free(rtkit_dev_t *r) {}
 static void pmgr_reset(u8 die, const char *name) { resets++; event('R'); }
 static int pmgr_power_is_on(int die, const char *name) { return 1; }
@@ -459,6 +462,8 @@ int main(int argc, char **argv)
     } else if ((failure >= 2 && failure <= 5) || failure == 8) {
         assert(queue_frees == 0 && asc_frees == 0 && resets == 0);
         assert(!nvme_initialized);
+        /* A controller whose set-up failed is shut down (T8152's is not, once it was taken over). */
+        assert(shutdown_calls == (failure >= 3 && failure <= 5));
         unsigned saved_allocated = allocated;
         int saved_publications = publications, saved_commands = commands;
         /* Clearing the mock fault or changing handoff policy cannot recover DMA. */
