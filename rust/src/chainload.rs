@@ -61,6 +61,173 @@ mod path_tests {
     }
 }
 
+/// load_image() on a whole disk, read through nvme.rs: a GPT with a FAT32 volume.
+#[cfg(test)]
+mod disk_tests {
+    use super::{load_image, Error};
+    use crate::nvme::{tests::with_image, SECTOR_SIZE};
+    use crate::trial;
+    use fatfs::{FileSystem, FsOptions, IoBase, Read, Seek, SeekFrom, Write};
+    use sha2::{Digest, Sha256};
+    use std::{cell::RefCell, rc::Rc};
+    use uuid::Uuid;
+
+    const ESP: &str = "5a1e0f2b-3c4d-4e5f-8a9b-0c1d2e3f4051";
+    const FIRST: usize = 3;
+
+    /// A volume in memory. Clones share it, so it survives its FileSystem.
+    #[derive(Clone)]
+    struct Mem(Rc<RefCell<Vec<u8>>>, usize);
+
+    impl IoBase for Mem {
+        type Error = ();
+    }
+    impl Read for Mem {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let data = self.0.borrow();
+            let n = buf.len().min(data.len() - self.1);
+            buf[..n].copy_from_slice(&data[self.1..self.1 + n]);
+            self.1 += n;
+            Ok(n)
+        }
+    }
+    impl Write for Mem {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            self.0.borrow_mut()[self.1..self.1 + buf.len()].copy_from_slice(buf);
+            self.1 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+    impl Seek for Mem {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64, ()> {
+            self.1 = match pos {
+                SeekFrom::Start(n) => n as usize,
+                SeekFrom::Current(n) => (self.1 as i64 + n) as usize,
+                SeekFrom::End(n) => (self.0.borrow().len() as i64 + n) as usize,
+            };
+            Ok(self.1 as u64)
+        }
+    }
+
+    fn put(to: &mut [u8], at: usize, bytes: &[u8]) {
+        to[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn crc32(bytes: &[u8]) -> [u8; 4] {
+        let crc = bytes.iter().fold(!0u32, |crc, &b| {
+            (0..8).fold(crc ^ b as u32, |c, _| {
+                (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+            })
+        });
+        (!crc).to_le_bytes()
+    }
+
+    /// 64 blocks of FAT32 (marked as such: far below its usual cluster count) with `files`.
+    fn volume(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut v = vec![0u8; 64 * SECTOR_SIZE];
+        put(&mut v, 0, &[0xeb, 0x58, 0x90]);
+        put(&mut v, 11, &(SECTOR_SIZE as u16).to_le_bytes());
+        // blocks per cluster, reserved blocks, FATs
+        put(&mut v, 13, &[1, 8, 0, 2]);
+        v[21] = 0xf8;
+        put(&mut v, 32, &64u32.to_le_bytes());
+        // blocks per FAT; the root directory's cluster, FSInfo, backup boot sector
+        put(&mut v, 36, &[1]);
+        put(&mut v, 44, &[2, 0, 0, 0, 1, 0, 6]);
+        put(&mut v, 64, &[0x80, 0, 0x29]);
+        put(&mut v, 71, b"EFI        FAT32   ");
+        put(&mut v, 510, &[0x55, 0xaa]);
+        v.copy_within(..SECTOR_SIZE, 6 * SECTOR_SIZE);
+        put(&mut v, SECTOR_SIZE, b"RRaA");
+        put(&mut v, SECTOR_SIZE + 484, b"rrAa");
+        put(&mut v, SECTOR_SIZE + 488, &[0xff; 8]);
+        put(&mut v, SECTOR_SIZE + 510, &[0x55, 0xaa]);
+        for fat in [8, 9] {
+            let entries = [0x0fff_fff8u32, 0x0fff_ffff, 0x0fff_ffff];
+            for (i, entry) in entries.iter().enumerate() {
+                put(&mut v, fat * SECTOR_SIZE + 4 * i, &entry.to_le_bytes());
+            }
+        }
+
+        let mem = Mem(Rc::new(RefCell::new(v)), 0);
+        let fs = FileSystem::new(mem.clone(), FsOptions::new()).unwrap();
+        for (path, data) in files {
+            if let Some((dir, _)) = path.rsplit_once('/') {
+                fs.root_dir().create_dir(dir).unwrap();
+            }
+            let mut file = fs.root_dir().create_file(path).unwrap();
+            file.write_all(data).unwrap();
+        }
+        fs.unmount().unwrap();
+        let v = mem.0.borrow().clone();
+        v
+    }
+
+    fn disk(volume: &[u8]) -> Vec<u8> {
+        let last = FIRST + volume.len() / SECTOR_SIZE - 1;
+        let mut d = vec![0u8; FIRST * SECTOR_SIZE];
+        let entry = 2 * SECTOR_SIZE;
+        d[entry] = 1; // any type
+        let uuid = Uuid::parse_str(ESP).unwrap().to_bytes_le();
+        put(&mut d, entry + 16, &uuid);
+        put(&mut d, entry + 32, &(FIRST as u64).to_le_bytes());
+        put(&mut d, entry + 40, &(last as u64).to_le_bytes());
+        let header = &mut [0u8; 92];
+        put(header, 0, b"EFI PART");
+        put(header, 8, &[0, 0, 1, 0, 92]);
+        put(header, 24, &1u64.to_le_bytes());
+        put(header, 32, &(last as u64 + 1).to_le_bytes());
+        put(header, 40, &(FIRST as u64).to_le_bytes());
+        put(header, 48, &(last as u64).to_le_bytes());
+        put(header, 72, &2u64.to_le_bytes());
+        put(header, 80, &[1, 0, 0, 0, 128]);
+        put(header, 88, &crc32(&d[entry..entry + 128]));
+        let crc = crc32(header);
+        put(header, 16, &crc);
+        put(&mut d, SECTOR_SIZE, header);
+        d.extend_from_slice(volume);
+        d
+    }
+
+    fn load(files: &[(&str, &[u8])], trial: &mut [u8]) -> Result<Vec<u8>, Error> {
+        let spec = format!("{ESP};m1n1/boot-ctxr.bin");
+        with_image(0, &disk(&volume(files)), || {
+            load_image(&spec, None, Some(trial))
+        })
+    }
+
+    #[test]
+    fn a_pin_that_cannot_be_followed_does_not_stop_the_boot() {
+        let marker = [trial::ARMED, b"m1n1/next.bin\n"].concat();
+        let digest = |image: &[u8]| Sha256::digest(image).to_vec();
+        for (pin, image) in [
+            (digest(b"saved"), &b"saved"[..]),
+            (digest(b"configured"), b"configured"),
+            (digest(b"neither"), b"configured"),
+            (digest(b"saved")[..31].to_vec(), b"configured"),
+            ([digest(b"saved"), vec![0]].concat(), b"configured"),
+            (vec![], b"configured"),
+        ] {
+            let files: &[(&str, &[u8])] = &[
+                ("aura-try", &marker),
+                ("m1n1/next.bin", b"trial"),
+                ("m1n1/boot-ctxr.bin", b"configured"),
+                ("m1n1/boot-ctxr.bin.prev", b"saved"),
+                ("m1n1/ctxr.pin", &pin),
+            ];
+            // The trial waits until the pin is gone: spending its marker would write (nvme.rs).
+            // Nor does one that was taken before go on.
+            for mut trial in [*b"\0             ", *b"m1n1/next.bin\0"] {
+                assert_eq!(load(files, &mut trial).unwrap(), image);
+                assert_eq!(trial[0], 0);
+            }
+        }
+    }
+}
+
 impl From<gpt::Error<nvme::Error>> for Error {
     fn from(err: gpt::Error<nvme::Error>) -> Error {
         Error::GPTError(err)
@@ -302,15 +469,22 @@ fn load_image(
     // The writer installs this digest before touching either CTXR name.
     // A pending publication takes priority over any trial or proxy reread.
     if path == "m1n1/boot-ctxr.bin" {
-        match read_bounded(&root, "m1n1/ctxr.pin", 32) {
-            Err(Error::FileNotFound) => (),
-            Err(e) => return Err(e),
-            Ok(pin) => {
-                if let Some(buf) = trial {
-                    buf[0] = 0;
-                }
-                return read_pinned(&pin, |name| read_bounded(&root, name, 16 * 1024 * 1024));
+        let pinned = match read_bounded(&root, "m1n1/ctxr.pin", 32) {
+            Err(Error::FileNotFound) => None,
+            pin => Some(pin.and_then(|pin| {
+                read_pinned(&pin, |name| read_bounded(&root, name, 16 * 1024 * 1024))
+            })),
+        };
+        if let Some(pinned) = pinned {
+            if let Some(buf) = trial {
+                buf[0] = 0;
             }
+            // A pin that fits neither file must not stop the boot. It protects nothing: whoever
+            // can write it can write the image, and any signature is checked later.
+            return pinned.or_else(|err| {
+                println!("ctxr.pin: {:?}, booting the configured image", err);
+                read_file(&root, path)
+            });
         }
     }
 
