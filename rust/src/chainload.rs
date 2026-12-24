@@ -64,12 +64,13 @@ mod path_tests {
 /// load_image() on a whole disk, read through nvme.rs: a GPT with a FAT32 volume.
 #[cfg(test)]
 mod disk_tests {
-    use super::{load_image, Error};
-    use crate::nvme::{tests::with_image, SECTOR_SIZE};
+    use super::{load_image, rust_free_image, rust_load_image, Error, NO_IMAGE};
+    use crate::nvme::tests::{set_bad_block, with_image};
+    use crate::nvme::SECTOR_SIZE;
     use crate::trial;
     use fatfs::{FileSystem, FsOptions, IoBase, Read, Seek, SeekFrom, Write};
     use sha2::{Digest, Sha256};
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, ffi::CString, ptr::null_mut, rc::Rc};
     use uuid::Uuid;
 
     const ESP: &str = "5a1e0f2b-3c4d-4e5f-8a9b-0c1d2e3f4051";
@@ -155,8 +156,8 @@ mod disk_tests {
         let mem = Mem(Rc::new(RefCell::new(v)), 0);
         let fs = FileSystem::new(mem.clone(), FsOptions::new()).unwrap();
         for (path, data) in files {
-            if let Some((dir, _)) = path.rsplit_once('/') {
-                fs.root_dir().create_dir(dir).unwrap();
+            for (i, _) in path.match_indices('/') {
+                fs.root_dir().create_dir(&path[..i]).unwrap();
             }
             let mut file = fs.root_dir().create_file(path).unwrap();
             file.write_all(data).unwrap();
@@ -225,6 +226,79 @@ mod disk_tests {
                 assert_eq!(trial[0], 0);
             }
         }
+    }
+
+    /// What rust_load_image() returns for m1n1/boot-ctxr.bin, with a block that cannot be read.
+    fn code(volume: &[u8], bad: Option<usize>) -> i32 {
+        let spec = CString::new(format!("{ESP};m1n1/boot-ctxr.bin")).unwrap();
+        let (mut image, mut size) = (null_mut(), 0);
+        with_image(0, &disk(volume), || unsafe {
+            if let Some(bad) = bad {
+                set_bad_block(bad as u64);
+            }
+            let (spec, none) = (spec.as_ptr(), null_mut());
+            let ret = rust_load_image(spec, &mut image, &mut size, null_mut(), none, 0);
+            if ret == 0 {
+                rust_free_image(image, size);
+            }
+            ret
+        })
+    }
+
+    fn find(volume: &[u8], bytes: &[u8]) -> usize {
+        let mut found = (0..volume.len()).filter(|&i| volume[i..].starts_with(bytes));
+        let at = found.next().unwrap();
+        assert!(found.next().is_none());
+        at
+    }
+
+    /// chainload.c takes the spare for NO_IMAGE only.
+    #[test]
+    fn a_file_without_an_image_is_told_from_an_ssd_error() {
+        let two_blocks = [7; SECTOR_SIZE + 1];
+        let good = volume(&[("m1n1/boot-ctxr.bin", &two_blocks)]);
+        assert_eq!(code(&good, None), 0);
+
+        for files in [
+            &[("m1n1/boot-ctxr.bin.prev", &two_blocks[..])][..],
+            &[("m1n1/boot-ctxr.bin", b"")],
+            &[("m1n1/boot-ctxr.bin/a", b"a folder")],
+        ] {
+            assert_eq!(code(&volume(files), None), NO_IMAGE);
+        }
+        let entry = find(&good, b"BOOT-C~1BIN");
+        // The directory promises a third block, but the FAT has only two for the file.
+        let mut cut = good.clone();
+        put(
+            &mut cut,
+            entry + 28,
+            &(2 * SECTOR_SIZE as u32 + 1).to_le_bytes(),
+        );
+        assert_eq!(code(&cut, None), NO_IMAGE);
+        // The long name does not belong to the entry any more: only BOOT-C~1.BIN is left.
+        let mut renamed = good.clone();
+        renamed[entry - 32 + 13] ^= 1;
+        assert_eq!(code(&renamed, None), NO_IMAGE);
+
+        // Two files that fit the name: which one is right?
+        let mut two = volume(&[
+            ("m1n1/boot-ctxr.bin", &two_blocks),
+            ("m1n1/boot-ctxr.biX", &two_blocks),
+        ]);
+        let last = find(&two, b"i\0X\0") + 2;
+        two[last] = b'n';
+        assert_eq!(code(&two, None), -1);
+
+        // One bad block, wherever it is, never makes a good file look like a missing one.
+        let failed = (0..FIRST + 64).filter(|&bad| match code(&good, Some(bad)) {
+            0 => false,
+            ret => {
+                assert_eq!(ret, -1, "block {bad}");
+                true
+            }
+        });
+        // GPT (2), boot sector, FSInfo, FAT, root directory, m1n1, the file's two blocks
+        assert!(failed.count() >= 9);
     }
 }
 
@@ -514,6 +588,10 @@ fn load_image(
     read_file(&root, path)
 }
 
+/// The SSD could be read, but the file is missing, empty, too large or shorter than its size says
+/// (chainload.c: LOAD_NO_IMAGE).
+const NO_IMAGE: c_int = -2;
+
 #[no_mangle]
 pub unsafe extern "C" fn rust_load_image(
     raw_spec: *const c_char,
@@ -547,7 +625,10 @@ pub unsafe extern "C" fn rust_load_image(
         }
         Err(err) => {
             println!("Chainload failed: {:?}", err);
-            -1
+            match err {
+                Error::FileNotFound | Error::InvalidFile | Error::UnexpectedEof => NO_IMAGE,
+                _ => -1,
+            }
         }
     }
 }
