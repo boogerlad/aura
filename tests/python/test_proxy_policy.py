@@ -388,6 +388,8 @@ def test_a_failed_stage1_says_what_to_do(tmp_path):
 #define STAGE1 1
 #define USE_FB 1
 static unsigned board_id = 0x24;
+static bool nvme_previous_boot_ok;
+static bool nvme_shutdown(void) { return true; }
 static void mmu_init(void) {}
 static void watchdog_init(void) {}
 static int smp_init(void) { return 0; }
